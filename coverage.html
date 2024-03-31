@@ -1,0 +1,265 @@
+
+<!DOCTYPE html>
+<html>
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+		<title>rlsw: Go Coverage Report</title>
+		<style>
+			body {
+				background: black;
+				color: rgb(80, 80, 80);
+			}
+			body, pre, #legend span {
+				font-family: Menlo, monospace;
+				font-weight: bold;
+			}
+			#topbar {
+				background: black;
+				position: fixed;
+				top: 0; left: 0; right: 0;
+				height: 42px;
+				border-bottom: 1px solid rgb(80, 80, 80);
+			}
+			#content {
+				margin-top: 50px;
+			}
+			#nav, #legend {
+				float: left;
+				margin-left: 10px;
+			}
+			#legend {
+				margin-top: 12px;
+			}
+			#nav {
+				margin-top: 10px;
+			}
+			#legend span {
+				margin: 0 5px;
+			}
+			.cov0 { color: rgb(192, 0, 0) }
+.cov1 { color: rgb(128, 128, 128) }
+.cov2 { color: rgb(116, 140, 131) }
+.cov3 { color: rgb(104, 152, 134) }
+.cov4 { color: rgb(92, 164, 137) }
+.cov5 { color: rgb(80, 176, 140) }
+.cov6 { color: rgb(68, 188, 143) }
+.cov7 { color: rgb(56, 200, 146) }
+.cov8 { color: rgb(44, 212, 149) }
+.cov9 { color: rgb(32, 224, 152) }
+.cov10 { color: rgb(20, 236, 155) }
+
+		</style>
+	</head>
+	<body>
+		<div id="topbar">
+			<div id="nav">
+				<select id="files">
+				
+				<option value="file0">github.com/Amnesiac9/rlsw/rlsw.go (100.0%)</option>
+				
+				</select>
+			</div>
+			<div id="legend">
+				<span>not tracked</span>
+			
+				<span class="cov0">not covered</span>
+				<span class="cov8">covered</span>
+			
+			</div>
+		</div>
+		<div id="content">
+		
+		<pre class="file" id="file0" style="display: none">package rlsw
+
+import (
+        "errors"
+        "sync"
+        "time"
+)
+
+// Limiter is a sliding window rate limiter that allows for a certain number of requests per duration.
+type Limiter struct {
+        mu         sync.Mutex
+        timestamps []time.Time
+        limit      int
+        window     time.Duration
+}
+
+func NewRateLimiter(limit int, duration time.Duration) *Limiter <span class="cov8" title="1">{
+        return &amp;Limiter{
+                timestamps: make([]time.Time, 0),
+                limit:      limit,
+                window:     duration,
+        }
+}</span>
+
+func (r *Limiter) GetLimit() int <span class="cov8" title="1">{
+        return r.limit
+}</span>
+
+func (r *Limiter) SetLimit(limit int) <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        r.limit = limit
+}</span>
+
+func (r *Limiter) GetWindow() time.Duration <span class="cov8" title="1">{
+        return r.window
+}</span>
+
+func (r *Limiter) SetWindow(window time.Duration) <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        r.window = window
+}</span>
+
+// Clears the expired timestamps. Does not Lock or Unlock Mutex, never call on it's own.
+func (r *Limiter) clearExpired(now time.Time) <span class="cov8" title="1">{
+        for len(r.timestamps) &gt; 0 &amp;&amp; now.Sub(r.timestamps[0]) &gt; r.window </span><span class="cov8" title="1">{
+                r.timestamps = r.timestamps[1:]
+        }</span>
+}
+
+func (r *Limiter) addTime(timestamp time.Time) <span class="cov8" title="1">{
+        r.timestamps = append(r.timestamps, timestamp)
+}</span>
+
+func (r *Limiter) getWaitTime(now time.Time) time.Duration <span class="cov8" title="1">{
+        return r.window - now.Sub(r.timestamps[0])
+}</span>
+
+func (r *Limiter) removeOldest() <span class="cov8" title="1">{
+        r.timestamps = r.timestamps[1:]
+}</span>
+
+// Allow returns true if the window has space for another request and appends a timestamp to the window.
+func (r *Limiter) Allow() bool <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        now := time.Now()
+        r.clearExpired(now)
+
+        if len(r.timestamps) &gt;= r.limit </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">r.addTime(now)
+        return true</span>
+}
+
+// Schedule() removes any expired timestamps, then returns the duration to wait before another request should be allowed.
+//
+// If the request is allowed, it will append the current timestamp to the window.
+//
+// If the request is not allowed, it will append the current timestamp + the wait time to the timestamps, then remove the oldest timestamp, even if it's not expired.
+// This allows you to concurrently call Schedule() and ensure each request waits the appropriate amount of time.
+func (r *Limiter) Schedule() time.Duration <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        now := time.Now()
+        r.clearExpired(now)
+
+        if len(r.timestamps) &gt;= r.limit </span><span class="cov8" title="1">{
+                waitTime := r.getWaitTime(now)
+                r.addTime(now.Add(waitTime)) // Append the timestamp with the future time that the wait time with expire at.
+                r.removeOldest()             // Remove the oldest timestamp, this way, the next request will need to wait longer.
+                return waitTime
+        }</span>
+
+        <span class="cov8" title="1">r.addTime(now)
+        return 0</span>
+}
+
+// Wait calls time.Sleep(r.Schedule()). This blocks until the rate limiter allows another request. If blocked, it schedules the time in the future on the timestamps, and removes the oldest timestamp.
+// This way, the next request will need to wait longer.
+func (r *Limiter) Wait() <span class="cov8" title="1">{
+        time.Sleep(r.Schedule())
+}</span>
+
+// The problem with this is that if used with go routines, concurrent requests to GetWaitTime() will return the same or close to the wait WaitTime
+// This won't be accurate if there is a time gap between the oldest time and the next available time.
+// func (r *Limiter) Wait_Old() {
+//         time.Sleep(r.GetWaitTime())
+//         r.addTime(time.Now())
+// }
+
+// Clears expired timestamps, then gets the current wait time and returns it without appending to the timestamps. Returns 0 if there is no wait.
+func (r *Limiter) GetWaitTime() time.Duration <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        now := time.Now()
+        r.clearExpired(now)
+
+        if len(r.timestamps) &gt;= r.limit </span><span class="cov8" title="1">{
+                return r.getWaitTime(now)
+        }</span>
+
+        <span class="cov8" title="1">return 0</span>
+}
+
+// Clears the expired timestamps. Uses a mutex to lock and unlock, safe to call manually.
+//
+// Not normally needed, since Allow(), Schedule(), and Wait() all clear the expired timestamps.
+func (r *Limiter) Clear() <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        r.timestamps = make([]time.Time, 0)
+}</span>
+
+// Clears any expired timestamps, then returns the current len of r.timestamps
+func (r *Limiter) TimeStampCount() int <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        r.clearExpired(time.Now())
+
+        return len(r.timestamps)
+}</span>
+
+func (r *Limiter) WaitWithLimit(waitLimit time.Duration) error <span class="cov8" title="1">{
+        if r.GetWaitTime() &gt; waitLimit </span><span class="cov8" title="1">{
+                return errors.New("Wait time exceeds limit")
+        }</span>
+
+        <span class="cov8" title="1">r.Wait()
+
+        return nil</span>
+}
+</pre>
+		
+		</div>
+	</body>
+	<script>
+	(function() {
+		var files = document.getElementById('files');
+		var visible;
+		files.addEventListener('change', onChange, false);
+		function select(part) {
+			if (visible)
+				visible.style.display = 'none';
+			visible = document.getElementById(part);
+			if (!visible)
+				return;
+			files.value = part;
+			visible.style.display = 'block';
+			location.hash = part;
+		}
+		function onChange() {
+			select(files.value);
+			window.scrollTo(0, 0);
+		}
+		if (location.hash != "") {
+			select(location.hash.substr(1));
+		}
+		if (!visible) {
+			select("file0");
+		}
+	})();
+	</script>
+</html>
