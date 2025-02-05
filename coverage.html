@@ -79,10 +79,11 @@ import (
 
 // Limiter is a sliding window rate limiter that allows for a certain number of requests per duration.
 type Limiter struct {
-        mu         sync.Mutex
-        timestamps []time.Time
-        limit      int
-        window     time.Duration
+        mu          sync.Mutex
+        timestamps  []time.Time
+        limit       int
+        window      time.Duration
+        maxWaitTime time.Duration
 }
 
 func NewRateLimiter(limit int, duration time.Duration) *Limiter <span class="cov8" title="1">{
@@ -224,6 +225,22 @@ func (r *Limiter) TimeStampCount() int <span class="cov8" title="1">{
 
 func (r *Limiter) WaitWithLimit(waitLimit time.Duration) error <span class="cov8" title="1">{
         if r.GetWaitTime() &gt; waitLimit </span><span class="cov8" title="1">{
+                return errors.New("Wait time exceeds limit")
+        }</span>
+
+        <span class="cov8" title="1">r.Wait()
+
+        return nil</span>
+}
+
+func (r *Limiter) SetMaxWaitTime(waitLimit time.Duration) <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+        r.maxWaitTime = waitLimit
+}</span>
+
+func (r *Limiter) WaitWithInternalLimit() error <span class="cov8" title="1">{
+        if r.maxWaitTime != 0 &amp;&amp; r.GetWaitTime() &gt; r.maxWaitTime </span><span class="cov8" title="1">{
                 return errors.New("Wait time exceeds limit")
         }</span>
 
