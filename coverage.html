@@ -55,9 +55,9 @@
 			<div id="nav">
 				<select id="files">
 				
-				<option value="file0">github.com/Amnesiac9/rlsw/rlsw.go (100.0%)</option>
+				<option value="file0">github.com/Amnesiac9/rlsw/rlsw.go (95.4%)</option>
 				
-				<option value="file1">github.com/Amnesiac9/rlsw/rlsw_sublimiter.go (100.0%)</option>
+				<option value="file1">github.com/Amnesiac9/rlsw/rlsw_sublimiter.go (77.6%)</option>
 				
 				</select>
 			</div>
@@ -74,10 +74,32 @@
 		<pre class="file" id="file0" style="display: none">package rlsw
 
 import (
+        "context"
         "errors"
         "sync"
         "time"
 )
+
+// ErrWaitTimeExceedsLimit is returned when a request is refused because it would
+// have had to wait longer than the caller was willing to.
+var ErrWaitTimeExceedsLimit = errors.New("wait time exceeds limit")
+
+// sleepOrCancel blocks for d, or until ctx is done, whichever happens first.
+func sleepOrCancel(ctx context.Context, d time.Duration) error <span class="cov8" title="1">{
+        if d &lt;= 0 </span><span class="cov8" title="1">{
+                return ctx.Err()
+        }</span>
+
+        <span class="cov8" title="1">t := time.NewTimer(d)
+        defer t.Stop()
+
+        select </span>{
+        case &lt;-t.C:<span class="cov0" title="0">
+                return nil</span>
+        case &lt;-ctx.Done():<span class="cov8" title="1">
+                return ctx.Err()</span>
+        }
+}
 
 // Limiter is a sliding window rate limiter that allows for a certain number of requests per duration.
 type Limiter struct {
@@ -177,11 +199,56 @@ func (r *Limiter) Schedule() time.Duration <span class="cov8" title="1">{
         return 0</span>
 }
 
+// ScheduleWithLimit behaves like Schedule, except it refuses to reserve a slot when the
+// resulting wait would exceed max, returning ErrWaitTimeExceedsLimit instead.
+//
+// The check and the reservation happen under a single lock, so concurrent callers can
+// never be handed a wait longer than the max they asked for. On rejection the window is
+// left untouched: a caller that gives up must not consume capacity, otherwise it would
+// push the wait out further for everyone behind it.
+func (r *Limiter) ScheduleWithLimit(max time.Duration) (time.Duration, error) <span class="cov8" title="1">{
+        r.mu.Lock()
+        defer r.mu.Unlock()
+
+        now := time.Now()
+        r.clearExpired(now)
+
+        if len(r.timestamps) &gt;= r.limit </span><span class="cov8" title="1">{
+                waitTime := r.getWaitTime(now)
+                if waitTime &gt; max </span><span class="cov8" title="1">{
+                        return 0, ErrWaitTimeExceedsLimit
+                }</span>
+                <span class="cov8" title="1">r.addTime(now.Add(waitTime))
+                r.removeOldest()
+                return waitTime, nil</span>
+        }
+
+        <span class="cov8" title="1">r.addTime(now)
+        return 0, nil</span>
+}
+
 // Wait calls time.Sleep(r.Schedule()). This blocks until the rate limiter allows another request. If blocked, it schedules the time in the future on the timestamps, and removes the oldest timestamp.
 // This way, the next request will need to wait longer.
+//
+// Wait is unbounded: under sustained overload Schedule keeps pushing the window further
+// into the future, so callers can end up sleeping for hours. Prefer WaitContext.
 func (r *Limiter) Wait() <span class="cov8" title="1">{
         time.Sleep(r.Schedule())
 }</span>
+
+// WaitContext reserves a slot and blocks until it is due, returning early if ctx is
+// cancelled. If the required wait exceeds max it returns ErrWaitTimeExceedsLimit without
+// blocking or reserving.
+//
+// Unlike Wait, this can never park a goroutine indefinitely.
+func (r *Limiter) WaitContext(ctx context.Context, max time.Duration) error <span class="cov8" title="1">{
+        waitTime, err := r.ScheduleWithLimit(max)
+        if err != nil </span><span class="cov8" title="1">{
+                return err
+        }</span>
+
+        <span class="cov8" title="1">return sleepOrCancel(ctx, waitTime)</span>
+}
 
 // The problem with this is that if used with go routines, concurrent requests to GetWaitTime() will return the same or close to the wait WaitTime
 // This won't be accurate if there is a time gap between the oldest time and the next available time.
@@ -202,7 +269,7 @@ func (r *Limiter) GetWaitTime() time.Duration <span class="cov8" title="1">{
                 return r.getWaitTime(now)
         }</span>
 
-        <span class="cov8" title="1">return 0</span>
+        <span class="cov0" title="0">return 0</span>
 }
 
 // Clears the expired timestamps. Uses a mutex to lock and unlock, safe to call manually.
@@ -225,12 +292,15 @@ func (r *Limiter) TimeStampCount() int <span class="cov8" title="1">{
         return len(r.timestamps)
 }</span>
 
+// WaitWithLimit blocks until the limiter allows another request, unless that would mean
+// waiting longer than waitLimit, in which case it returns ErrWaitTimeExceedsLimit.
 func (r *Limiter) WaitWithLimit(waitLimit time.Duration) error <span class="cov8" title="1">{
-        if r.GetWaitTime() &gt; waitLimit </span><span class="cov8" title="1">{
-                return errors.New("Wait time exceeds limit")
+        waitTime, err := r.ScheduleWithLimit(waitLimit)
+        if err != nil </span><span class="cov8" title="1">{
+                return err
         }</span>
 
-        <span class="cov8" title="1">r.Wait()
+        <span class="cov8" title="1">time.Sleep(waitTime)
 
         return nil</span>
 }
@@ -242,19 +312,23 @@ func (r *Limiter) SetMaxWaitTime(waitLimit time.Duration) <span class="cov8" tit
 }</span>
 
 func (r *Limiter) WaitWithInternalLimit() error <span class="cov8" title="1">{
-        if r.maxWaitTime != 0 &amp;&amp; r.GetWaitTime() &gt; r.maxWaitTime </span><span class="cov8" title="1">{
-                return errors.New("Wait time exceeds limit")
+        r.mu.Lock()
+        maxWaitTime := r.maxWaitTime
+        r.mu.Unlock()
+
+        if maxWaitTime == 0 </span><span class="cov0" title="0">{
+                r.Wait()
+                return nil
         }</span>
 
-        <span class="cov8" title="1">r.Wait()
-
-        return nil</span>
+        <span class="cov8" title="1">return r.WaitWithLimit(maxWaitTime)</span>
 }
 </pre>
 		
 		<pre class="file" id="file1" style="display: none">package rlsw
 
 import (
+        "context"
         "fmt"
         "time"
 )
@@ -322,9 +396,68 @@ func (s *SubLimiter) Schedule() time.Duration <span class="cov8" title="1">{
         return 0</span>
 }
 
+// ScheduleWithLimit behaves like Schedule, except it refuses to reserve a slot when the
+// resulting wait would exceed max, returning ErrWaitTimeExceedsLimit instead.
+//
+// The check and the reservation happen under a single lock, so concurrent callers can
+// never be handed a wait longer than the max they asked for. On rejection the parent
+// window is left untouched.
+func (s *SubLimiter) ScheduleWithLimit(max time.Duration) (time.Duration, error) <span class="cov8" title="1">{
+        s.parent.mu.Lock()
+        defer s.parent.mu.Unlock()
+
+        now := time.Now()
+        s.parent.clearExpired(now)
+
+        if len(s.parent.timestamps) &gt;= s.limit </span><span class="cov8" title="1">{
+                waitTime := s.parent.getWaitTime(now)
+                if waitTime &gt; max </span><span class="cov8" title="1">{
+                        return 0, ErrWaitTimeExceedsLimit
+                }</span>
+
+                <span class="cov0" title="0">s.parent.addTime(now.Add(waitTime))
+
+                // Only remove a timestamp if parent has also hit its own limit, matching Schedule.
+                if len(s.parent.timestamps) &gt;= s.parent.limit </span><span class="cov0" title="0">{
+                        s.parent.removeOldest()
+                }</span>
+                <span class="cov0" title="0">return waitTime, nil</span>
+        }
+
+        <span class="cov8" title="1">s.parent.addTime(now)
+        return 0, nil</span>
+}
+
+// Wait is unbounded: under sustained overload Schedule keeps pushing the window further
+// into the future, so callers can end up sleeping for hours. Prefer WaitContext.
 func (s *SubLimiter) Wait() <span class="cov8" title="1">{
         time.Sleep(s.Schedule())
 }</span>
+
+// WaitWithLimit blocks until the limiter allows another request, unless that would mean
+// waiting longer than waitLimit, in which case it returns ErrWaitTimeExceedsLimit.
+func (s *SubLimiter) WaitWithLimit(waitLimit time.Duration) error <span class="cov0" title="0">{
+        waitTime, err := s.ScheduleWithLimit(waitLimit)
+        if err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+
+        <span class="cov0" title="0">time.Sleep(waitTime)
+
+        return nil</span>
+}
+
+// WaitContext reserves a slot and blocks until it is due, returning early if ctx is
+// cancelled. If the required wait exceeds max it returns ErrWaitTimeExceedsLimit without
+// blocking or reserving.
+func (s *SubLimiter) WaitContext(ctx context.Context, max time.Duration) error <span class="cov0" title="0">{
+        waitTime, err := s.ScheduleWithLimit(max)
+        if err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+
+        <span class="cov0" title="0">return sleepOrCancel(ctx, waitTime)</span>
+}
 
 // Clears expired timestamps, then gets the current wait time and returns it without appending to the timestamps. Returns 0 if there is no wait.
 func (s *SubLimiter) GetWaitTime() time.Duration <span class="cov8" title="1">{
